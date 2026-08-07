@@ -1,0 +1,19 @@
+{
+  "name": "line-claude-bot",
+  "version": "1.0.0",
+  "description": "A LINE chatbot powered by Anthropic's Claude API, deployed on Render",
+  "main": "index.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@line/bot-sdk": "^9.4.2",
+    "@anthropic-ai/sdk": "^0.32.1",
+    "express": "^4.19.2",
+    "dotenv": "^16.4.5"
+  }
+}
