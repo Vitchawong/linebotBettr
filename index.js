@@ -14,7 +14,9 @@ const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
-const MODEL = 'claude-haiku-4-5-20251001';
+// const MODEL = 'claude-haiku-4-5-20251001';
+const MODEL = 'claude-sonnet-4-6';
+
 
 // Simple in-memory conversation history per user. This resets whenever
 // Render restarts the service (e.g. on redeploy, or after idling on the
