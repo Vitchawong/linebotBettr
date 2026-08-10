@@ -2,7 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const line = require('@line/bot-sdk');
 const Anthropic = require('@anthropic-ai/sdk');
-const { buildSystemPrompt } = require('./prompts');
+const { buildSystemPrompt, splitIntoBubbles } = require('./prompts');
 
 // ---- Config ----
 const lineConfig = {
@@ -17,6 +17,8 @@ const anthropic = new Anthropic({
 // const MODEL = 'claude-haiku-4-5-20251001';
 const MODEL = 'claude-sonnet-4-6';
 
+// LINE's replyMessage accepts at most 5 message objects per call.
+const MAX_LINE_MESSAGES = 5;
 
 // Simple in-memory conversation history per user. This resets whenever
 // Render restarts the service (e.g. on redeploy, or after idling on the
@@ -81,6 +83,11 @@ async function getImageContentBlock(messageId) {
 // ---- Claude call ----
 // `content` can be a plain string (text message) or an array of content
 // blocks (e.g. an image block, optionally alongside a text block).
+// Returns the raw reply text from Claude, which may contain "|||"
+// delimiters marking where it should be split into separate LINE bubbles
+// (see BASE_PROMPT's formatting rules in prompts.js). History is stored
+// with the delimiters intact so the summarization step can read it as a
+// single reply.
 async function getClaudeReply(userId, content) {
   pushToHistory(userId, 'user', content);
 
@@ -106,6 +113,27 @@ async function getClaudeReply(userId, content) {
 
   pushToHistory(userId, 'assistant', reply);
   return reply;
+}
+
+// Turns a raw Claude reply (possibly "|||"-delimited) into an array of
+// LINE text message objects, ready to pass to replyMessage/pushMessage.
+// Caps at MAX_LINE_MESSAGES since that's the hard limit LINE enforces per
+// reply call; if the model ever over-produces bubbles, the last bubble
+// absorbs the remainder so nothing silently gets dropped.
+function toLineMessages(rawText) {
+  const bubbles = splitIntoBubbles(rawText);
+
+  if (bubbles.length === 0) {
+    return [{ type: 'text', text: rawText.trim() || '...' }];
+  }
+
+  if (bubbles.length > MAX_LINE_MESSAGES) {
+    const head = bubbles.slice(0, MAX_LINE_MESSAGES - 1);
+    const tail = bubbles.slice(MAX_LINE_MESSAGES - 1).join(' ');
+    return [...head, tail].map((text) => ({ type: 'text', text }));
+  }
+
+  return bubbles.map((text) => ({ type: 'text', text }));
 }
 
 // ---- LINE event handling ----
@@ -160,10 +188,7 @@ async function handleEvent(event) {
     replyText = 'Sorry, something went wrong on my end. Please try again in a moment.';
   }
 
-  return client.replyMessage(event.replyToken, {
-    type: 'text',
-    text: replyText,
-  });
+  return client.replyMessage(event.replyToken, toLineMessages(replyText));
 }
 
 // ---- Express app ----
