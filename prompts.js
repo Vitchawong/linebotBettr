@@ -241,10 +241,32 @@ function buildSystemPrompt({ persona, userMemory, programState = 'none', include
  */
 function splitIntoBubbles(rawText) {
   if (!rawText) return [];
-  return rawText
-    .split('|||')
+
+  // Primary path: model followed the formatting rule and used "|||".
+  if (rawText.includes('|||')) {
+    return rawText
+      .split('|||')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+  }
+
+  // Fallback: model forgot the delimiter but still wrote in separate
+  // paragraphs (blank line between them). Treat each paragraph as its own
+  // bubble rather than sending one long block. A single blank line and
+  // multiple consecutive blank lines are both treated as one paragraph
+  // break.
+  const paragraphs = rawText
+    .split(/\n\s*\n/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
+
+  if (paragraphs.length > 1) {
+    return paragraphs;
+  }
+
+  // No paragraph breaks either — return as a single bubble.
+  const single = rawText.trim();
+  return single ? [single] : [];
 }
 
 module.exports = {
