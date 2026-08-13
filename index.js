@@ -50,6 +50,14 @@ function setPersona(userId, persona) {
 // Matches messages like "persona: belle", "Persona:Ben", "PERSONA : Belle"
 const PERSONA_COMMAND_RE = /^\s*persona\s*:\s*(ben|belle)\s*$/i;
 
+// Matches natural Thai phrases anywhere in the message, e.g. "คุยกับเบนหน่อย",
+// "อยากคุยกับเบลล์ค่ะ", "เปลี่ยนเป็นเบน". Intentionally not anchored/exact like
+// PERSONA_COMMAND_RE above, since users won't type an exact command syntax.
+// "เบน" as a substring can't accidentally match inside "เบลล์" (the character
+// right after เบ differs: น vs ล), so the two patterns can't both match.
+const TALK_TO_BEN_RE = /(คุยกับเบน|เปลี่ยนเป็นเบน)/;
+const TALK_TO_BELLE_RE = /(คุยกับเบลล์|เปลี่ยนเป็นเบลล์)/;
+
 function getHistory(userId) {
   if (!conversations.has(userId)) conversations.set(userId, []);
   return conversations.get(userId);
@@ -246,8 +254,11 @@ async function handleEvent(event) {
     console.log(`Message from ${userId}: ${text}`);
 
     const personaMatch = text.match(PERSONA_COMMAND_RE);
-    if (personaMatch) {
-      const persona = personaMatch[1].toLowerCase();
+    const wantsBen = TALK_TO_BEN_RE.test(text);
+    const wantsBelle = TALK_TO_BELLE_RE.test(text);
+
+    if (personaMatch || wantsBen || wantsBelle) {
+      const persona = personaMatch ? personaMatch[1].toLowerCase() : wantsBelle ? 'belle' : 'ben';
       setPersona(userId, persona);
       const confirmText =
         persona === 'belle'
