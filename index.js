@@ -2,7 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const line = require('@line/bot-sdk');
 const Anthropic = require('@anthropic-ai/sdk');
-const { buildSystemPrompt, splitIntoBubbles } = require('./prompts');
+const { buildSystemBlocks, splitIntoBubbles } = require('./prompts');
 
 // ---- Config ----
 const lineConfig = {
@@ -14,18 +14,63 @@ const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
-// const MODEL = 'claude-haiku-4-5-20251001';
-const MODEL = 'claude-sonnet-4-6';
+// Two-tier model routing: most messages go to the small/fast model; we
+// escalate to the large model when the message is an image, is long, has
+// built up a long conversation, or touches a topic BASE_PROMPT treats as
+// safety-critical (medical boundary, extreme dieting, disordered-eating
+// signals, emotional distress). Getting nuance wrong on those topics costs
+// far more than the latency saved by using the small model, so we don't
+// try to save tokens there.
+const MODEL_SMALL = 'claude-haiku-4-5-20251001';
+const MODEL_LARGE = 'claude-sonnet-4-6';
+
+const ESCALATION_KEYWORDS = [
+  // medical / conditions
+  'เบาหวาน', 'ไต', 'หัวใจ', 'ตั้งครรภ์', 'ยา', 'โรค', 'ป่วย', 'อาการ',
+  // extreme dieting / disordered-eating signals
+  'อดอาหาร', 'ไม่กิน', 'ล้วงคอ', 'อาเจียน', 'รู้สึกผิด', 'อ้วนไป', 'ผอมไป',
+  'หักโหม', 'ลดน้ำหนักเร็ว',
+  // emotional distress
+  'เศร้า', 'ทำร้ายตัวเอง', 'ท้อ', 'หมดหวัง', 'เครียดมาก',
+];
+
+const LONG_MESSAGE_CHAR_THRESHOLD = 220;
+const LONG_HISTORY_MESSAGE_THRESHOLD = 12;
+
+// `content` here is whatever gets passed into getClaudeReply: a plain
+// string, or an array of content blocks (image + optional text).
+function needsLargeModel(content, historyLength) {
+  const blocks = Array.isArray(content) ? content : null;
+  const hasImage = blocks ? blocks.some((b) => b.type === 'image') : false;
+  if (hasImage) return true;
+
+  if (historyLength > LONG_HISTORY_MESSAGE_THRESHOLD) return true;
+
+  const text = blocks
+    ? blocks
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text)
+        .join(' ')
+    : content;
+
+  if (!text) return false;
+  if (text.length > LONG_MESSAGE_CHAR_THRESHOLD) return true;
+  if (ESCALATION_KEYWORDS.some((kw) => text.includes(kw))) return true;
+
+  return false;
+}
 
 // LINE's replyMessage/pushMessage accept at most 5 message objects per call.
 const MAX_LINE_MESSAGES = 5;
 
-// Bumped from 400 -> 700. 400 was tight enough that replies (especially
-// ones mixing Thai + English loanwords like "เลเยอร์", "six pack") could
-// get squeezed right at the token budget edge, which raised the odds of
-// malformed/garbled output. 700 gives headroom for the normal 1-3 bubble,
-// up-to-5-sentence format without meaningfully changing response time.
-const MAX_TOKENS = 700;
+// 400 (the original spec) was tight enough that replies mixing Thai +
+// English loanwords (e.g. "เลเยอร์", "six pack") could get squeezed right
+// at the token budget edge, which is part of what caused the garbled-text
+// bug fixed earlier. 550 is a middle ground: faster than the 700 we set
+// as that bug's fix, while still leaving headroom for the normal 1-3
+// bubble, up-to-5-sentence format. Drop to 400 if you want the extra
+// speed and are OK re-monitoring for truncation artifacts.
+const MAX_TOKENS = 400;
 
 // Simple in-memory conversation history per user. This resets whenever
 // Render restarts the service (e.g. on redeploy, or after idling on the
@@ -122,18 +167,22 @@ async function getImageContentBlock(messageId) {
 async function getClaudeReply(userId, content) {
   pushToHistory(userId, 'user', content);
 
-  const system = buildSystemPrompt({
+  const history = getHistory(userId);
+
+  const system = buildSystemBlocks({
     persona: getPersona(userId),
     userMemory: '', // wire up to your summarization step later
     programState: 'none',
     includeProgram: false,
   });
 
+  const model = needsLargeModel(content, history.length) ? MODEL_LARGE : MODEL_SMALL;
+
   const response = await anthropic.messages.create({
-    model: MODEL,
+    model,
     max_tokens: MAX_TOKENS,
     system,
-    messages: getHistory(userId),
+    messages: history,
   });
 
   const rawReply = response.content
@@ -141,6 +190,8 @@ async function getClaudeReply(userId, content) {
     .map((block) => block.text)
     .join('\n')
     .trim();
+
+  console.log(`[${userId}] model=${model} cache_read=${response.usage?.cache_read_input_tokens ?? 0} cache_write=${response.usage?.cache_creation_input_tokens ?? 0}`);
 
   const reply = sanitizeReply(rawReply);
 

@@ -132,9 +132,16 @@ Free tier / Paywall (อ่านค่า MESSAGE_COUNT)
 โทน: เสียดายที่ต้องหยุด ไม่ใช่บีบให้ซื้อ
 ห้ามพูดถึงราคา/การจ่ายเงินเอง เว้นแต่ user ถาม
 
-{{PROGRAM_MODULE}}
+{{PROGRAM_MODULE}}`;
 
-ข้อมูลความจำของ user
+// Everything above this point (persona + shared rules + program module) is
+// identical for every message from a given persona/includeProgram
+// combination — it only changes when you edit the prompt itself. That
+// makes it a good prompt-caching prefix. Per-user data (memory, program
+// day) is deliberately kept OUT of BASE_PROMPT and appended separately at
+// call time via buildSystemBlocks(), so the cached prefix stays byte-for-
+// byte identical across different users and turns.
+const DYNAMIC_SUFFIX_TEMPLATE = `ข้อมูลความจำของ user
 {{USER_MEMORY}}
 
 สถานะโปรแกรม: {{PROGRAM_STATE}}`;
@@ -243,10 +250,64 @@ function buildSystemPrompt({ persona, userMemory, programState = 'none', include
     throw new Error(`Unknown persona "${persona}". Expected "ben" or "belle".`);
   }
 
-  return BASE_PROMPT.replace('{{PERSONA_BLOCK}}', personaBlock)
-    .replace('{{PROGRAM_MODULE}}', includeProgram ? PROGRAM_MODULE : '')
-    .replace('{{USER_MEMORY}}', userMemory || 'ยังไม่มีข้อมูล — user ใหม่')
-    .replace('{{PROGRAM_STATE}}', programState);
+  const staticPart = BASE_PROMPT.replace('{{PERSONA_BLOCK}}', personaBlock).replace(
+    '{{PROGRAM_MODULE}}',
+    includeProgram ? PROGRAM_MODULE : ''
+  );
+
+  const dynamicPart = DYNAMIC_SUFFIX_TEMPLATE.replace(
+    '{{USER_MEMORY}}',
+    userMemory || 'ยังไม่มีข้อมูล — user ใหม่'
+  ).replace('{{PROGRAM_STATE}}', programState);
+
+  return `${staticPart}\n\n${dynamicPart}`;
+}
+
+/**
+ * Same inputs as buildSystemPrompt, but returns an array of Anthropic
+ * content blocks instead of a single string, with a `cache_control`
+ * breakpoint placed after the static persona+rules portion. Pass this
+ * directly as the `system` param to anthropic.messages.create to enable
+ * prompt caching: Anthropic caches everything up to and including the
+ * marked block, so repeat calls with the same persona/includeProgram only
+ * pay full input-token cost for the short per-user memory/program-state
+ * suffix, not the entire multi-thousand-token base prompt.
+ *
+ * Note: the static portion needs to be long enough to meet Anthropic's
+ * minimum cacheable prompt length (varies by model, roughly 1024+ tokens
+ * for Sonnet-class models) — BASE_PROMPT + a persona block comfortably
+ * clears that on its own.
+ *
+ * @param {Object} opts - see buildSystemPrompt
+ * @returns {Array<Object>} content blocks for the `system` param
+ */
+function buildSystemBlocks({ persona, userMemory, programState = 'none', includeProgram = false }) {
+  const personaBlock = PERSONAS[persona];
+  if (!personaBlock) {
+    throw new Error(`Unknown persona "${persona}". Expected "ben" or "belle".`);
+  }
+
+  const staticPart = BASE_PROMPT.replace('{{PERSONA_BLOCK}}', personaBlock).replace(
+    '{{PROGRAM_MODULE}}',
+    includeProgram ? PROGRAM_MODULE : ''
+  );
+
+  const dynamicPart = DYNAMIC_SUFFIX_TEMPLATE.replace(
+    '{{USER_MEMORY}}',
+    userMemory || 'ยังไม่มีข้อมูล — user ใหม่'
+  ).replace('{{PROGRAM_STATE}}', programState);
+
+  return [
+    {
+      type: 'text',
+      text: staticPart,
+      cache_control: { type: 'ephemeral' },
+    },
+    {
+      type: 'text',
+      text: dynamicPart,
+    },
+  ];
 }
 
 /**
@@ -297,5 +358,6 @@ module.exports = {
   SUMMARIZATION_PROMPT,
   PERSONAS,
   buildSystemPrompt,
+  buildSystemBlocks,
   splitIntoBubbles,
 };
