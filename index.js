@@ -171,7 +171,7 @@ function toLineMessages(rawText) {
 // (We use pushMessage here instead of replyMessage because after a
 // debounce delay the original replyToken(s) may already be stale/expired,
 // and because we're deliberately not replying 1:1 to a specific event.)
-const DEBOUNCE_MS = 7500;
+const DEBOUNCE_MS = 1500;
 const pendingBuffers = new Map(); // userId -> { blocks: string|block[], timer }
 
 function bufferAndSchedule(userId, contentBlock) {
