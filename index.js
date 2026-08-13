@@ -104,8 +104,8 @@ async function getImageContentBlock(messageId) {
 
 // ---- Claude call ----
 // `content` can be a plain string (text message) or an array of content
-// blocks (e.g. an image block plus a text block, when the user sent both
-// together and they got batched by the debounce buffer below).
+// blocks (e.g. a pending image block plus this new text block, combined
+// via takePendingImages() below when the user follows up on a photo).
 // Returns the sanitized reply text from Claude, which may contain "|||"
 // delimiters marking where it should be split into separate LINE bubbles
 // (see BASE_PROMPT's formatting rules in prompts.js). History is stored
@@ -161,70 +161,63 @@ function toLineMessages(rawText) {
   return bubbles.map((text) => ({ type: 'text', text }));
 }
 
-// ---- Per-user debounce buffer ----
+// ---- Per-user pending image ("ask, then wait for the follow-up text") ----
 // LINE always delivers an image + a text message sent "together" as two
-// separate webhook events. Without batching, each event independently
-// triggers its own Claude call and its own reply, which is why the bot
-// answered twice. Instead, we buffer content blocks per user for a short
-// window and, once things go quiet, combine everything into a single
-// Claude call and a single set of LINE bubbles sent via pushMessage.
-// (We use pushMessage here instead of replyMessage because after a
-// debounce delay the original replyToken(s) may already be stale/expired,
-// and because we're deliberately not replying 1:1 to a specific event.)
-const DEBOUNCE_MS = 1500;
-const pendingBuffers = new Map(); // userId -> { blocks: string|block[], timer }
+// separate webhook events, so handling each independently caused the bot
+// to answer twice. Instead of guessing a debounce window, we ask the user
+// what they want to know about the image and hold it until their next text
+// message arrives, then combine the two into a single Claude call.
+//
+// blocks: array of Anthropic image content blocks (supports the user
+//         sending more than one photo before following up with text)
+// timestamp: last-updated time, used to expire stale pending images so a
+//            much-later unrelated message doesn't accidentally get an old
+//            photo attached to it
+const PENDING_IMAGE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const pendingImages = new Map(); // userId -> { blocks: [], timestamp: number }
 
-function bufferAndSchedule(userId, contentBlock) {
-  let buf = pendingBuffers.get(userId);
-  if (!buf) {
-    buf = { blocks: [], timer: null };
-    pendingBuffers.set(userId, buf);
-  }
-  buf.blocks.push(contentBlock);
-
-  if (buf.timer) clearTimeout(buf.timer);
-  buf.timer = setTimeout(() => {
-    flushBuffer(userId).catch((err) => {
-      console.error(`Failed to flush buffer for ${userId}:`, err);
-    });
-  }, DEBOUNCE_MS);
+function askAboutImageText(persona) {
+  return persona === 'belle'
+    ? 'ต้องการทราบอะไรเกี่ยวกับรูปนี้คะ'
+    : 'ต้องการทราบอะไรเกี่ยวกับรูปนี้ครับ';
 }
 
-async function flushBuffer(userId) {
-  const buf = pendingBuffers.get(userId);
-  if (!buf || buf.blocks.length === 0) return;
-  pendingBuffers.delete(userId);
-
-  // Single plain-text message: keep it as a string (matches original
-  // behavior / keeps history simple). Anything else (image blocks, or a
-  // mix of image + text) becomes a content-block array.
-  const content =
-    buf.blocks.length === 1 && typeof buf.blocks[0] === 'string'
-      ? buf.blocks[0]
-      : buf.blocks.flatMap((b) => (typeof b === 'string' ? [{ type: 'text', text: b }] : b));
-
-  let replyText;
-  try {
-    replyText = await getClaudeReply(userId, content);
-    console.log(`Reply to ${userId}: ${replyText}`);
-  } catch (err) {
-    console.error('Claude API error:', err);
-    replyText = 'Sorry, something went wrong on my end. Please try again in a moment.';
-  }
-
-  try {
-    await client.pushMessage(userId, toLineMessages(replyText));
-  } catch (err) {
-    console.error('LINE push error:', err);
-  }
+function addPendingImage(userId, imageBlock) {
+  const existing = pendingImages.get(userId);
+  const isFresh = existing && Date.now() - existing.timestamp <= PENDING_IMAGE_TTL_MS;
+  const blocks = isFresh ? existing.blocks : [];
+  blocks.push(imageBlock);
+  pendingImages.set(userId, { blocks, timestamp: Date.now() });
 }
+
+// Pops the user's pending image blocks if any exist and haven't expired.
+// Returns [] if there's nothing usable, and always clears the entry so a
+// stale/expired image never silently gets attached to a later message.
+function takePendingImages(userId) {
+  const existing = pendingImages.get(userId);
+  pendingImages.delete(userId);
+  if (!existing) return [];
+  if (Date.now() - existing.timestamp > PENDING_IMAGE_TTL_MS) return [];
+  return existing.blocks;
+}
+
+// Periodic sweep so pending images that never get a follow-up don't sit in
+// memory forever.
+setInterval(() => {
+  const now = Date.now();
+  for (const [userId, entry] of pendingImages) {
+    if (now - entry.timestamp > PENDING_IMAGE_TTL_MS) {
+      pendingImages.delete(userId);
+    }
+  }
+}, 5 * 60 * 1000).unref();
 
 // ---- LINE event handling ----
-// Deliberately synchronous/fast: this only validates the event, handles
-// the persona-switch command inline (single immediate reply, no Claude
-// call needed), or hands normal text/image content off to the debounce
-// buffer. It never awaits a Claude call directly, so the webhook route
-// below can ack LINE quickly and avoid triggering redelivery.
+// Text messages are answered immediately (directly, or combined with a
+// pending image via takePendingImages). Image messages are held via
+// addPendingImage and immediately get a short clarifying-question reply
+// instead of a Claude call — the actual Claude call happens once the
+// follow-up text arrives.
 async function handleEvent(event) {
   if (event.type !== 'message') {
     return null;
@@ -259,15 +252,30 @@ async function handleEvent(event) {
       });
     }
 
-    bufferAndSchedule(userId, text);
-    return null;
+    // If the user has a photo pending (sent earlier, still within TTL),
+    // this text is their answer to "ต้องการทราบอะไรเกี่ยวกับรูปนี้" — combine
+    // the image(s) with this text into a single Claude call. Otherwise
+    // it's just a normal standalone text message.
+    const pendingBlocks = takePendingImages(userId);
+    const content = pendingBlocks.length > 0 ? [...pendingBlocks, { type: 'text', text }] : text;
+
+    let replyText;
+    try {
+      replyText = await getClaudeReply(userId, content);
+      console.log(`Reply to ${userId}: ${replyText}`);
+    } catch (err) {
+      console.error('Claude API error:', err);
+      replyText = 'Sorry, something went wrong on my end. Please try again in a moment.';
+    }
+
+    return client.replyMessage(event.replyToken, toLineMessages(replyText));
   }
 
   if (event.message.type === 'image') {
     console.log(`Image message from ${userId}: ${event.message.id}`);
     try {
       const imageBlock = await getImageContentBlock(event.message.id);
-      bufferAndSchedule(userId, [imageBlock]);
+      addPendingImage(userId, imageBlock);
     } catch (err) {
       console.error('Failed to fetch image from LINE:', err);
       return client.replyMessage(event.replyToken, {
@@ -275,7 +283,14 @@ async function handleEvent(event) {
         text: "Sorry, I couldn't load that image. Please try sending it again.",
       });
     }
-    return null;
+
+    // Don't call Claude yet — ask what they want to know and wait for the
+    // follow-up text (handled above), which is what actually triggers the
+    // combined image+text Claude call.
+    return client.replyMessage(event.replyToken, {
+      type: 'text',
+      text: askAboutImageText(getPersona(userId)),
+    });
   }
 
   // Unsupported message type (video, audio, sticker, location, etc.)
@@ -289,11 +304,11 @@ const client = new line.Client(lineConfig);
 // The LINE middleware validates the signature and needs the RAW body,
 // so this route must NOT have express.json() applied before it.
 //
-// IMPORTANT: we ack LINE with 200 as soon as events are validated/queued,
-// NOT after Claude has replied. Actual Claude calls happen later, off the
-// request/response cycle, via the debounce buffer + pushMessage. This is
-// what stops LINE from redelivering the webhook (which was the root cause
-// of duplicate replies on quick successive messages).
+// IMPORTANT: we ack LINE with 200 immediately, then process events async
+// in the background. This keeps the webhook response fast regardless of
+// how long the Claude call inside handleEvent() takes, which is what
+// stops LINE from redelivering the webhook (the root cause of duplicate
+// replies on quick successive messages).
 app.post('/webhook', line.middleware(lineConfig), (req, res) => {
   console.log(`Incoming webhook: ${req.body.events?.length || 0} event(s)`);
   res.status(200).end();
