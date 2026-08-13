@@ -17,8 +17,15 @@ const anthropic = new Anthropic({
 // const MODEL = 'claude-haiku-4-5-20251001';
 const MODEL = 'claude-sonnet-4-6';
 
-// LINE's replyMessage accepts at most 5 message objects per call.
+// LINE's replyMessage/pushMessage accept at most 5 message objects per call.
 const MAX_LINE_MESSAGES = 5;
+
+// Bumped from 400 -> 700. 400 was tight enough that replies (especially
+// ones mixing Thai + English loanwords like "เลเยอร์", "six pack") could
+// get squeezed right at the token budget edge, which raised the odds of
+// malformed/garbled output. 700 gives headroom for the normal 1-3 bubble,
+// up-to-5-sentence format without meaningfully changing response time.
+const MAX_TOKENS = 700;
 
 // Simple in-memory conversation history per user. This resets whenever
 // Render restarts the service (e.g. on redeploy, or after idling on the
@@ -56,6 +63,21 @@ function pushToHistory(userId, role, content) {
   }
 }
 
+// ---- Output sanitation ----
+// Strips glyphs from scripts we never expect in a Thai/English bot reply
+// (Lao, Myanmar, Khmer, and a few other ranges that sit near Thai in
+// Unicode). This is a safety net: if a reply ever comes back with stray
+// characters from these ranges, we scrub them before the text is (a) shown
+// to the user and (b) saved into conversation history. (b) matters most —
+// without it, one garbled reply gets stored, the model sees its own past
+// output on the next turn, and can echo/continue the corruption for that
+// user going forward.
+const UNEXPECTED_SCRIPT_RE = /[\u0E80-\u0EFF\u1000-\u109F\u1780-\u17FF\u1980-\u19DF]/g;
+
+function sanitizeReply(text) {
+  return text.replace(UNEXPECTED_SCRIPT_RE, '').replace(/[ \t]{2,}/g, ' ').trim();
+}
+
 // ---- LINE media helpers ----
 async function streamToBuffer(stream) {
   const chunks = [];
@@ -82,12 +104,13 @@ async function getImageContentBlock(messageId) {
 
 // ---- Claude call ----
 // `content` can be a plain string (text message) or an array of content
-// blocks (e.g. an image block, optionally alongside a text block).
-// Returns the raw reply text from Claude, which may contain "|||"
+// blocks (e.g. an image block plus a text block, when the user sent both
+// together and they got batched by the debounce buffer below).
+// Returns the sanitized reply text from Claude, which may contain "|||"
 // delimiters marking where it should be split into separate LINE bubbles
 // (see BASE_PROMPT's formatting rules in prompts.js). History is stored
-// with the delimiters intact so the summarization step can read it as a
-// single reply.
+// with the delimiters intact so a future summarization step can read it as
+// a single reply.
 async function getClaudeReply(userId, content) {
   pushToHistory(userId, 'user', content);
 
@@ -100,16 +123,18 @@ async function getClaudeReply(userId, content) {
 
   const response = await anthropic.messages.create({
     model: MODEL,
-    max_tokens: 400,
+    max_tokens: MAX_TOKENS,
     system,
     messages: getHistory(userId),
   });
 
-  const reply = response.content
+  const rawReply = response.content
     .filter((block) => block.type === 'text')
     .map((block) => block.text)
     .join('\n')
     .trim();
+
+  const reply = sanitizeReply(rawReply);
 
   pushToHistory(userId, 'assistant', reply);
   return reply;
@@ -118,8 +143,8 @@ async function getClaudeReply(userId, content) {
 // Turns a raw Claude reply (possibly "|||"-delimited) into an array of
 // LINE text message objects, ready to pass to replyMessage/pushMessage.
 // Caps at MAX_LINE_MESSAGES since that's the hard limit LINE enforces per
-// reply call; if the model ever over-produces bubbles, the last bubble
-// absorbs the remainder so nothing silently gets dropped.
+// call; if the model ever over-produces bubbles, the last bubble absorbs
+// the remainder so nothing silently gets dropped.
 function toLineMessages(rawText) {
   const bubbles = splitIntoBubbles(rawText);
 
@@ -136,20 +161,91 @@ function toLineMessages(rawText) {
   return bubbles.map((text) => ({ type: 'text', text }));
 }
 
+// ---- Per-user debounce buffer ----
+// LINE always delivers an image + a text message sent "together" as two
+// separate webhook events. Without batching, each event independently
+// triggers its own Claude call and its own reply, which is why the bot
+// answered twice. Instead, we buffer content blocks per user for a short
+// window and, once things go quiet, combine everything into a single
+// Claude call and a single set of LINE bubbles sent via pushMessage.
+// (We use pushMessage here instead of replyMessage because after a
+// debounce delay the original replyToken(s) may already be stale/expired,
+// and because we're deliberately not replying 1:1 to a specific event.)
+const DEBOUNCE_MS = 1500;
+const pendingBuffers = new Map(); // userId -> { blocks: string|block[], timer }
+
+function bufferAndSchedule(userId, contentBlock) {
+  let buf = pendingBuffers.get(userId);
+  if (!buf) {
+    buf = { blocks: [], timer: null };
+    pendingBuffers.set(userId, buf);
+  }
+  buf.blocks.push(contentBlock);
+
+  if (buf.timer) clearTimeout(buf.timer);
+  buf.timer = setTimeout(() => {
+    flushBuffer(userId).catch((err) => {
+      console.error(`Failed to flush buffer for ${userId}:`, err);
+    });
+  }, DEBOUNCE_MS);
+}
+
+async function flushBuffer(userId) {
+  const buf = pendingBuffers.get(userId);
+  if (!buf || buf.blocks.length === 0) return;
+  pendingBuffers.delete(userId);
+
+  // Single plain-text message: keep it as a string (matches original
+  // behavior / keeps history simple). Anything else (image blocks, or a
+  // mix of image + text) becomes a content-block array.
+  const content =
+    buf.blocks.length === 1 && typeof buf.blocks[0] === 'string'
+      ? buf.blocks[0]
+      : buf.blocks.flatMap((b) => (typeof b === 'string' ? [{ type: 'text', text: b }] : b));
+
+  let replyText;
+  try {
+    replyText = await getClaudeReply(userId, content);
+    console.log(`Reply to ${userId}: ${replyText}`);
+  } catch (err) {
+    console.error('Claude API error:', err);
+    replyText = 'Sorry, something went wrong on my end. Please try again in a moment.';
+  }
+
+  try {
+    await client.pushMessage(userId, toLineMessages(replyText));
+  } catch (err) {
+    console.error('LINE push error:', err);
+  }
+}
+
 // ---- LINE event handling ----
+// Deliberately synchronous/fast: this only validates the event, handles
+// the persona-switch command inline (single immediate reply, no Claude
+// call needed), or hands normal text/image content off to the debounce
+// buffer. It never awaits a Claude call directly, so the webhook route
+// below can ack LINE quickly and avoid triggering redelivery.
 async function handleEvent(event) {
   if (event.type !== 'message') {
     return null;
   }
 
+  // LINE marks retried webhook deliveries with deliveryContext.isRedelivery.
+  // Skip these outright — without this check, any webhook that isn't
+  // acked fast enough gets resent and reprocessed from scratch, which is
+  // what caused the "types multiple messages -> bot replies twice" bug.
+  if (event.deliveryContext?.isRedelivery) {
+    console.log('Skipping redelivered webhook event:', event.webhookEventId);
+    return null;
+  }
+
   const userId = event.source.userId || 'unknown-user';
-  let content;
 
   if (event.message.type === 'text') {
-    content = event.message.text;
-    console.log(`Message from ${userId}: ${content}`);
+    const text = event.message.text;
+    console.log(`Message from ${userId}: ${text}`);
 
-    const personaMatch = content.match(PERSONA_COMMAND_RE);
+    const personaMatch = text.match(PERSONA_COMMAND_RE);
     if (personaMatch) {
       const persona = personaMatch[1].toLowerCase();
       setPersona(userId, persona);
@@ -162,11 +258,16 @@ async function handleEvent(event) {
         text: confirmText,
       });
     }
-  } else if (event.message.type === 'image') {
+
+    bufferAndSchedule(userId, text);
+    return null;
+  }
+
+  if (event.message.type === 'image') {
     console.log(`Image message from ${userId}: ${event.message.id}`);
     try {
       const imageBlock = await getImageContentBlock(event.message.id);
-      content = [imageBlock];
+      bufferAndSchedule(userId, [imageBlock]);
     } catch (err) {
       console.error('Failed to fetch image from LINE:', err);
       return client.replyMessage(event.replyToken, {
@@ -174,21 +275,11 @@ async function handleEvent(event) {
         text: "Sorry, I couldn't load that image. Please try sending it again.",
       });
     }
-  } else {
-    // Unsupported message type (video, audio, sticker, location, etc.)
     return null;
   }
 
-  let replyText;
-  try {
-    replyText = await getClaudeReply(userId, content);
-    console.log(`Reply to ${userId}: ${replyText}`);
-  } catch (err) {
-    console.error('Claude API error:', err);
-    replyText = 'Sorry, something went wrong on my end. Please try again in a moment.';
-  }
-
-  return client.replyMessage(event.replyToken, toLineMessages(replyText));
+  // Unsupported message type (video, audio, sticker, location, etc.)
+  return null;
 }
 
 // ---- Express app ----
@@ -197,14 +288,19 @@ const client = new line.Client(lineConfig);
 
 // The LINE middleware validates the signature and needs the RAW body,
 // so this route must NOT have express.json() applied before it.
+//
+// IMPORTANT: we ack LINE with 200 as soon as events are validated/queued,
+// NOT after Claude has replied. Actual Claude calls happen later, off the
+// request/response cycle, via the debounce buffer + pushMessage. This is
+// what stops LINE from redelivering the webhook (which was the root cause
+// of duplicate replies on quick successive messages).
 app.post('/webhook', line.middleware(lineConfig), (req, res) => {
   console.log(`Incoming webhook: ${req.body.events?.length || 0} event(s)`);
-  Promise.all(req.body.events.map(handleEvent))
-    .then((result) => res.json(result))
-    .catch((err) => {
-      console.error('Webhook handler error:', err);
-      res.status(500).end();
-    });
+  res.status(200).end();
+
+  Promise.all(req.body.events.map(handleEvent)).catch((err) => {
+    console.error('Webhook handler error:', err);
+  });
 });
 
 app.get('/', (req, res) => {
