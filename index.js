@@ -2,7 +2,8 @@ require('dotenv').config();
 const express = require('express');
 const line = require('@line/bot-sdk');
 const Anthropic = require('@anthropic-ai/sdk');
-const { buildSystemBlocks, splitIntoBubbles } = require('./prompts');
+const { buildSystemBlocks, splitIntoBubbles, SUMMARIZATION_PROMPT } = require('./prompts');
+const db = require('./db');
 
 // ---- Config ----
 const lineConfig = {
@@ -14,13 +15,13 @@ const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
-// Two-tier model routing: most messages go to the small/fast model; we
-// escalate to the large model when the message is an image, is long, has
-// built up a long conversation, or touches a topic BASE_PROMPT treats as
-// safety-critical (medical boundary, extreme dieting, disordered-eating
-// signals, emotional distress). Getting nuance wrong on those topics costs
-// far more than the latency saved by using the small model, so we don't
-// try to save tokens there.
+// Two-tier model routing: free-tier users get the small/fast model; paid
+// users get the large model. We still escalate a free user to the large
+// model when the message is an image or touches a topic BASE_PROMPT
+// treats as safety-critical (medical boundary, extreme dieting,
+// disordered-eating signals, emotional distress) — getting nuance wrong
+// there costs far more than the model-cost savings. Message length and
+// conversation length are no longer part of this decision; tier is.
 const MODEL_SMALL = 'claude-haiku-4-5-20251001';
 const MODEL_LARGE = 'claude-sonnet-4-6';
 
@@ -34,17 +35,15 @@ const ESCALATION_KEYWORDS = [
   'เศร้า', 'ทำร้ายตัวเอง', 'ท้อ', 'หมดหวัง', 'เครียดมาก',
 ];
 
-const LONG_MESSAGE_CHAR_THRESHOLD = 220;
-const LONG_HISTORY_MESSAGE_THRESHOLD = 12;
-
 // `content` here is whatever gets passed into getClaudeReply: a plain
 // string, or an array of content blocks (image + optional text).
-function needsLargeModel(content, historyLength) {
+// `tier` is 'free' | 'paid' for the user sending this message.
+function needsLargeModel(content, tier) {
+  if (tier === 'paid') return true;
+
   const blocks = Array.isArray(content) ? content : null;
   const hasImage = blocks ? blocks.some((b) => b.type === 'image') : false;
   if (hasImage) return true;
-
-  if (historyLength > LONG_HISTORY_MESSAGE_THRESHOLD) return true;
 
   const text = blocks
     ? blocks
@@ -54,7 +53,6 @@ function needsLargeModel(content, historyLength) {
     : content;
 
   if (!text) return false;
-  if (text.length > LONG_MESSAGE_CHAR_THRESHOLD) return true;
   if (ESCALATION_KEYWORDS.some((kw) => text.includes(kw))) return true;
 
   return false;
@@ -72,28 +70,101 @@ const MAX_LINE_MESSAGES = 5;
 // speed and are OK re-monitoring for truncation artifacts.
 const MAX_TOKENS = 400;
 
-// Simple in-memory conversation history per user. This resets whenever
-// Render restarts the service (e.g. on redeploy, or after idling on the
-// free tier). Fine for getting started; swap for a database later if you
-// want history to survive restarts.
-const conversations = new Map();
-const MAX_HISTORY_MESSAGES = 20;
+// Persona, tier, and full chat history are persisted in Postgres (see
+// db.js) instead of in-memory Maps, so they survive Render restarts and
+// free-tier spin-downs.
+//
+// How much history gets sent to Claude per turn depends on tier — and
+// deliberately the OTHER way round from what you'd expect:
+// - free tier runs on MODEL_SMALL (cheap), so we send the user's FULL
+//   conversation history with no cap. Context is basically free at that
+//   model's price point.
+// - paid tier runs on MODEL_LARGE (expensive), so we still cap context at
+//   PAID_TIER_HISTORY_LIMIT to keep cost predictable per turn.
+const PAID_TIER_HISTORY_LIMIT = 20;
 
-// Which persona each user has chosen. Defaults to 'ben' until they say
-// otherwise. Same in-memory caveat as conversations above.
-const userPersonas = new Map();
-const DEFAULT_PERSONA = 'ben';
-
-function getPersona(userId) {
-  return userPersonas.get(userId) || DEFAULT_PERSONA;
+function historyLimitForTier(tier) {
+  return tier === 'paid' ? PAID_TIER_HISTORY_LIMIT : null; // null = unlimited
 }
 
-function setPersona(userId, persona) {
-  userPersonas.set(userId, persona);
+// ---- Memory summarization (PRD 2.2) ----
+// Per the PRD: update the memory summary every 10-15 messages, not every
+// message, to control processing cost. 12 sits in the middle of that
+// range.
+const SUMMARY_INTERVAL = 12;
+
+// Turns one stored message's content (a plain string, or a content-block
+// array containing text/image blocks) into a flat line of text for the
+// summarization transcript. Images have no text to summarize on their
+// own, so they're represented by a placeholder — enough for the
+// summarizer to know an image was shared without needing to re-look at it.
+function contentToText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((block) => {
+      if (block.type === 'text') return block.text;
+      if (block.type === 'image') return '[ผู้ใช้ส่งรูปภาพ]';
+      return '';
+    })
+    .filter(Boolean)
+    .join(' ');
+}
+
+// Runs SUMMARIZATION_PROMPT over the last SUMMARY_INTERVAL messages plus
+// the existing memory, and saves the result back to the user's row.
+// Deliberately fire-and-forget from the caller's perspective (see call
+// site in getClaudeReply) — a failed or slow summarization should never
+// delay or break the user's actual reply. Uses the small/cheap model
+// since this is a background bookkeeping task, not a user-facing reply.
+async function summarizeMemory(userId) {
+  try {
+    const [currentMemory, recentHistory] = await Promise.all([
+      db.getMemory(userId),
+      db.getHistory(userId, SUMMARY_INTERVAL),
+    ]);
+
+    const transcript = recentHistory
+      .map((m) => `${m.role === 'user' ? 'User' : 'Bot'}: ${contentToText(m.content)}`)
+      .filter((line) => line.trim().length > 0)
+      .join('\n');
+
+    if (!transcript) return;
+
+    const response = await anthropic.messages.create({
+      model: MODEL_SMALL,
+      max_tokens: 300,
+      system: SUMMARIZATION_PROMPT,
+      messages: [
+        {
+          role: 'user',
+          content: `memory เดิม:\n${currentMemory || 'ยังไม่มีข้อมูล'}\n\nบทสนทนาล่าสุด:\n${transcript}`,
+        },
+      ],
+    });
+
+    const summary = response.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n')
+      .trim();
+
+    if (summary) {
+      await db.setMemory(userId, summary);
+      await db.trimHistory(userId);
+      console.log(`[${userId}] memory updated (${summary.length} chars), history trimmed to last ${db.MESSAGE_RETENTION_LIMIT}`);
+    }
+  } catch (err) {
+    console.error(`Memory summarization failed for ${userId}:`, err);
+  }
 }
 
 // Matches messages like "persona: belle", "Persona:Ben", "PERSONA : Belle"
 const PERSONA_COMMAND_RE = /^\s*persona\s*:\s*(ben|belle)\s*$/i;
+
+// Matches messages like "tier: paid", "Tier:Free". Manual override for
+// testing until a real payment webhook calls setTier() directly.
+const TIER_COMMAND_RE = /^\s*tier\s*:\s*(paid|free)\s*$/i;
 
 // Matches natural Thai phrases anywhere in the message, e.g. "คุยกับเบนหน่อย",
 // "อยากคุยกับเบลล์ค่ะ", "เปลี่ยนเป็นเบน". Intentionally not anchored/exact like
@@ -102,19 +173,6 @@ const PERSONA_COMMAND_RE = /^\s*persona\s*:\s*(ben|belle)\s*$/i;
 // right after เบ differs: น vs ล), so the two patterns can't both match.
 const TALK_TO_BEN_RE = /(คุยกับเบน|เปลี่ยนเป็นเบน)/;
 const TALK_TO_BELLE_RE = /(คุยกับเบลล์|เปลี่ยนเป็นเบลล์)/;
-
-function getHistory(userId) {
-  if (!conversations.has(userId)) conversations.set(userId, []);
-  return conversations.get(userId);
-}
-
-function pushToHistory(userId, role, content) {
-  const history = getHistory(userId);
-  history.push({ role, content });
-  if (history.length > MAX_HISTORY_MESSAGES) {
-    history.splice(0, history.length - MAX_HISTORY_MESSAGES);
-  }
-}
 
 // ---- Output sanitation ----
 // Strips glyphs from scripts we never expect in a Thai/English bot reply
@@ -165,18 +223,24 @@ async function getImageContentBlock(messageId) {
 // with the delimiters intact so a future summarization step can read it as
 // a single reply.
 async function getClaudeReply(userId, content) {
-  pushToHistory(userId, 'user', content);
+  const [persona, tier, memory] = await Promise.all([
+    db.getPersona(userId),
+    db.getTier(userId),
+    db.getMemory(userId),
+  ]);
 
-  const history = getHistory(userId);
+  await db.pushMessage(userId, 'user', content, persona);
+  const messageCount = await db.incrementMessageCount(userId);
 
   const system = buildSystemBlocks({
-    persona: getPersona(userId),
-    userMemory: '', // wire up to your summarization step later
+    persona,
+    userMemory: memory,
     programState: 'none',
     includeProgram: false,
   });
 
-  const model = needsLargeModel(content, history.length) ? MODEL_LARGE : MODEL_SMALL;
+  const model = needsLargeModel(content, tier) ? MODEL_LARGE : MODEL_SMALL;
+  const history = await db.getHistory(userId, historyLimitForTier(tier), persona);
 
   const response = await anthropic.messages.create({
     model,
@@ -191,11 +255,18 @@ async function getClaudeReply(userId, content) {
     .join('\n')
     .trim();
 
-  console.log(`[${userId}] model=${model} cache_read=${response.usage?.cache_read_input_tokens ?? 0} cache_write=${response.usage?.cache_creation_input_tokens ?? 0}`);
+  console.log(`[${userId}] persona=${persona} tier=${tier} model=${model} history=${history.length} cache_read=${response.usage?.cache_read_input_tokens ?? 0} cache_write=${response.usage?.cache_creation_input_tokens ?? 0}`);
 
   const reply = sanitizeReply(rawReply);
 
-  pushToHistory(userId, 'assistant', reply);
+  await db.pushMessage(userId, 'assistant', reply, persona);
+
+  // Fire-and-forget: don't make the user wait on a background memory
+  // update. summarizeMemory() handles its own errors internally.
+  if (messageCount % SUMMARY_INTERVAL === 0) {
+    summarizeMemory(userId);
+  }
+
   return reply;
 }
 
@@ -280,10 +351,10 @@ async function flushBuffer(userId) {
 
 // ---- LINE event handling ----
 // Deliberately synchronous/fast: this only validates the event, handles
-// the persona-switch command inline (single immediate reply, no Claude
-// call needed), or hands normal text/image content off to the debounce
-// buffer. It never awaits a Claude call directly, so the webhook route
-// below can ack LINE quickly and avoid triggering redelivery.
+// the persona-switch / tier commands inline (single immediate reply, no
+// Claude call needed), or hands normal text/image content off to the
+// debounce buffer. It never awaits a Claude call directly, so the webhook
+// route below can ack LINE quickly and avoid triggering redelivery.
 async function handleEvent(event) {
   if (event.type !== 'message') {
     return null;
@@ -310,7 +381,7 @@ async function handleEvent(event) {
 
     if (personaMatch || wantsBen || wantsBelle) {
       const persona = personaMatch ? personaMatch[1].toLowerCase() : wantsBelle ? 'belle' : 'ben';
-      setPersona(userId, persona);
+      await db.setPersona(userId, persona);
       const confirmText =
         persona === 'belle'
           ? 'เปลี่ยนเป็นเบลล์แล้วนะ 🙂 คุยกันต่อได้เลย'
@@ -318,6 +389,20 @@ async function handleEvent(event) {
       return client.replyMessage(event.replyToken, {
         type: 'text',
         text: confirmText,
+      });
+    }
+
+    // Manual tier override for testing before a real payment webhook is
+    // wired up to call db.setTier() directly. Also the direct control
+    // point for model routing and history-limit behavior, both of which
+    // are tier-based now.
+    const tierMatch = text.match(TIER_COMMAND_RE);
+    if (tierMatch) {
+      const tier = tierMatch[1].toLowerCase();
+      await db.setTier(userId, tier);
+      return client.replyMessage(event.replyToken, {
+        type: 'text',
+        text: `ตั้ง tier เป็น "${tier}" แล้ว (ใช้สำหรับเทสต์)`,
       });
     }
 
@@ -370,7 +455,15 @@ app.get('/', (req, res) => {
 });
 
 const port = process.env.PORT || 3000;
-app.listen(port, () => {
-  console.log(`Server listening on port ${port}`);
-  console.log(`Webhook endpoint: /webhook`);
-});
+
+db.initSchema()
+  .then(() => {
+    app.listen(port, () => {
+      console.log(`Server listening on port ${port}`);
+      console.log(`Webhook endpoint: /webhook`);
+    });
+  })
+  .catch((err) => {
+    console.error('Failed to initialize DB schema, exiting:', err);
+    process.exit(1);
+  });
