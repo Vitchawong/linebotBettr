@@ -23,25 +23,40 @@ pool.on('error', (err) => {
 // gone for good; whatever they contained should already be folded into
 // `users.memory` by the time trimHistory() runs (see its call site in
 // index.js's summarizeMemory()).
-const MESSAGE_RETENTION_LIMIT = 30;
+const MESSAGE_RETENTION_LIMIT = 15;
 
 // How many free messages a user gets before the bot should start nudging
 // them toward the 30-Day Bettr Reset. Kept here so it's next to the schema
 // that tracks it.
 const FREE_MESSAGE_LIMIT = 30;
 
+// Separate, tighter cap specifically for images on free tier — images
+// already force escalation to the large model (see needsLargeModel in
+// index.js), making them the most expensive thing a free user can send.
+// Shares the same rolling reset period as FREE_MESSAGE_LIMIT.
+const IMAGE_LIMIT = 3;
+
+// Placeholder conversion rate for the manual "เติม X บาท" chat command —
+// there's no real PromptPay pricing table yet, so this is just 1:1 baht-
+// to-credit for testing. Replace once real per-tier fixed pricing exists
+// (per the PRD: "PromptPay QR ราคาตายตัวตาม tier").
+const CREDIT_PER_BAHT = 1;
+
 // ---- Schema ----
 // content is stored as JSONB because it can be a plain string (text
 // message) or an array of Anthropic content blocks (e.g. an image block).
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
-  user_id        TEXT PRIMARY KEY,
-  persona        TEXT NOT NULL DEFAULT 'ben',
-  tier           TEXT NOT NULL DEFAULT 'free' CHECK (tier IN ('free', 'paid')),
-  program_state  TEXT NOT NULL DEFAULT 'none',
-  message_count  INTEGER NOT NULL DEFAULT 0,
-  memory         TEXT NOT NULL DEFAULT '',
-  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+  user_id                 TEXT PRIMARY KEY,
+  persona                 TEXT NOT NULL DEFAULT 'ben',
+  tier                    TEXT NOT NULL DEFAULT 'free' CHECK (tier IN ('free', 'paid')),
+  program_state           TEXT NOT NULL DEFAULT 'none',
+  message_count           INTEGER NOT NULL DEFAULT 0,
+  image_count             INTEGER NOT NULL DEFAULT 0,
+  message_count_reset_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  credit_balance          INTEGER NOT NULL DEFAULT 0,
+  memory                  TEXT NOT NULL DEFAULT '',
+  created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -62,6 +77,9 @@ async function initSchema() {
   // Migrations for columns added after the table already existed in some
   // deployments. No-ops if already present.
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS memory TEXT NOT NULL DEFAULT ''`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS message_count_reset_at TIMESTAMPTZ NOT NULL DEFAULT now()`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS image_count INTEGER NOT NULL DEFAULT 0`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS credit_balance INTEGER NOT NULL DEFAULT 0`);
   await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS persona TEXT`);
   console.log('DB schema ready.');
 }
@@ -126,22 +144,83 @@ async function setMemory(userId, memory) {
   await pool.query('UPDATE users SET memory = $2 WHERE user_id = $1', [userId, memory]);
 }
 
-// Increments and returns the user's total message count. Used to decide
-// when to show the free-tier paywall nudge (see FREE_MESSAGE_LIMIT above).
-async function incrementMessageCount(userId) {
+// Increments message_count (always) and image_count (only if isImage is
+// true) for the CURRENT rolling 30-day period, resetting BOTH together if
+// the period has expired since message_count_reset_at. One atomic UPDATE
+// so concurrent messages from the same user can't race and double-reset,
+// and so the two counters can never drift onto different periods.
+async function incrementCounters(userId, isImage) {
   await ensureUser(userId);
   const { rows } = await pool.query(
-    `UPDATE users SET message_count = message_count + 1
+    `UPDATE users
+     SET
+       message_count = CASE
+         WHEN now() - message_count_reset_at >= interval '30 days' THEN 1
+         ELSE message_count + 1
+       END,
+       image_count = CASE
+         WHEN now() - message_count_reset_at >= interval '30 days' THEN $2::int
+         ELSE image_count + $2::int
+       END,
+       message_count_reset_at = CASE
+         WHEN now() - message_count_reset_at >= interval '30 days' THEN now()
+         ELSE message_count_reset_at
+       END
      WHERE user_id = $1
-     RETURNING message_count`,
-    [userId]
+     RETURNING message_count, image_count`,
+    [userId, isImage ? 1 : 0]
   );
-  return rows[0].message_count;
+  return { messageCount: rows[0].message_count, imageCount: rows[0].image_count };
+}
+
+async function getImageCount(userId) {
+  const user = await ensureUser(userId);
+  return user.image_count;
 }
 
 async function getMessageCount(userId) {
   const user = await ensureUser(userId);
   return user.message_count;
+}
+
+// ---- Credits ----
+// Purchased usage quota, separate from tier and never expiring (per PRD
+// 2.5). Meant to be spent when a free-tier user would otherwise hit the
+// hard message/image cap — see the call sites in index.js.
+
+async function getCredits(userId) {
+  const user = await ensureUser(userId);
+  return user.credit_balance;
+}
+
+// Adds `amount` credits and returns the new balance. Called from the
+// manual "เติม X บาท" chat command for now (see index.js); swap the
+// call site for a real payment webhook handler once one exists.
+async function addCredits(userId, amount) {
+  await ensureUser(userId);
+  const { rows } = await pool.query(
+    `UPDATE users SET credit_balance = credit_balance + $2
+     WHERE user_id = $1
+     RETURNING credit_balance`,
+    [userId, amount]
+  );
+  return rows[0].credit_balance;
+}
+
+// Atomically spends `cost` credits if (and only if) the balance covers
+// it. Returns the new balance on success, or null if there weren't
+// enough credits (balance is left untouched in that case — the WHERE
+// clause makes this safe against a negative balance even under
+// concurrent calls).
+async function spendCredit(userId, cost = 1) {
+  await ensureUser(userId);
+  const { rows } = await pool.query(
+    `UPDATE users SET credit_balance = credit_balance - $2
+     WHERE user_id = $1 AND credit_balance >= $2
+     RETURNING credit_balance`,
+    [userId, cost]
+  );
+  return rows.length > 0 ? rows[0].credit_balance : null;
 }
 
 // ---- Chat history ----
@@ -222,11 +301,17 @@ module.exports = {
   setProgramState,
   getMemory,
   setMemory,
-  incrementMessageCount,
+  incrementCounters,
   getMessageCount,
+  getImageCount,
+  getCredits,
+  addCredits,
+  spendCredit,
   pushMessage,
   getHistory,
   trimHistory,
   FREE_MESSAGE_LIMIT,
+  IMAGE_LIMIT,
+  CREDIT_PER_BAHT,
   MESSAGE_RETENTION_LIMIT,
 };
