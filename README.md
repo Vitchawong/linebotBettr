@@ -89,4 +89,4 @@ Render auto-redeploys on every push to your connected branch — no separate dep
 
 - **Free tier spin-down**: after ~15 min idle, the service sleeps; the next message will be slow (30-60s) while it wakes up, then normal after that. This can make a Verify attempt in LINE time out if the service was asleep — try Verify twice if the first one fails.
 - **Conversation memory**: stored in memory per user, resets on redeploy or spin-down/wake cycles. For persistent memory, add a database later (same idea as the Redis approach from the Vercel version).
-- **Model**: `claude-sonnet-4-6`, set in `index.js` inside `getClaudeReply`.
+- **Model**: `claude-sonnet-5`, set in `index.js` inside `getClaudeReply`.

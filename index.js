@@ -23,7 +23,7 @@ const anthropic = new Anthropic({
 // there costs far more than the model-cost savings. Message length and
 // conversation length are no longer part of this decision; tier is.
 const MODEL_SMALL = 'claude-haiku-4-5-20251001';
-const MODEL_LARGE = 'claude-sonnet-4-6';
+const MODEL_LARGE = 'claude-sonnet-5';
 
 const ESCALATION_KEYWORDS = [
   // medical / conditions
