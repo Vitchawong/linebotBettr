@@ -25,16 +25,14 @@ pool.on('error', (err) => {
 // index.js's summarizeMemory()).
 const MESSAGE_RETENTION_LIMIT = 15;
 
-// How many free messages a user gets before the bot should start nudging
-// them toward the 30-Day Bettr Reset. Kept here so it's next to the schema
-// that tracks it.
-const FREE_MESSAGE_LIMIT = 30;
-
-// Separate, tighter cap specifically for images on free tier — images
-// already force escalation to the large model (see needsLargeModel in
-// index.js), making them the most expensive thing a free user can send.
-// Shares the same rolling reset period as FREE_MESSAGE_LIMIT.
-const IMAGE_LIMIT = 3;
+// Daily message/image caps, per tier. Free and paid now BOTH have real
+// caps — paid is just much more generous. Once either cap is exceeded,
+// the bot tries to spend a purchased credit before falling back to a
+// hard block (see index.js).
+const FREE_MESSAGE_LIMIT = 15;
+const PAID_MESSAGE_LIMIT = 100;
+const FREE_IMAGE_LIMIT = 3;
+const PAID_IMAGE_LIMIT = 20;
 
 // Placeholder conversion rate for the manual "เติม X บาท" chat command —
 // there's no real PromptPay pricing table yet, so this is just 1:1 baht-
@@ -145,9 +143,10 @@ async function setMemory(userId, memory) {
 }
 
 // Increments message_count (always) and image_count (only if isImage is
-// true) for the CURRENT rolling 30-day period, resetting BOTH together if
-// the period has expired since message_count_reset_at. One atomic UPDATE
-// so concurrent messages from the same user can't race and double-reset,
+// true) for the CURRENT rolling 24-hour period, resetting BOTH together
+// if the period has expired since message_count_reset_at (per-user
+// rolling day, not a shared calendar-day boundary). One atomic UPDATE so
+// concurrent messages from the same user can't race and double-reset,
 // and so the two counters can never drift onto different periods.
 async function incrementCounters(userId, isImage) {
   await ensureUser(userId);
@@ -155,15 +154,15 @@ async function incrementCounters(userId, isImage) {
     `UPDATE users
      SET
        message_count = CASE
-         WHEN now() - message_count_reset_at >= interval '30 days' THEN 1
+         WHEN now() - message_count_reset_at >= interval '1 day' THEN 1
          ELSE message_count + 1
        END,
        image_count = CASE
-         WHEN now() - message_count_reset_at >= interval '30 days' THEN $2::int
+         WHEN now() - message_count_reset_at >= interval '1 day' THEN $2::int
          ELSE image_count + $2::int
        END,
        message_count_reset_at = CASE
-         WHEN now() - message_count_reset_at >= interval '30 days' THEN now()
+         WHEN now() - message_count_reset_at >= interval '1 day' THEN now()
          ELSE message_count_reset_at
        END
      WHERE user_id = $1
@@ -311,7 +310,9 @@ module.exports = {
   getHistory,
   trimHistory,
   FREE_MESSAGE_LIMIT,
-  IMAGE_LIMIT,
+  PAID_MESSAGE_LIMIT,
+  FREE_IMAGE_LIMIT,
+  PAID_IMAGE_LIMIT,
   CREDIT_PER_BAHT,
   MESSAGE_RETENTION_LIMIT,
 };
