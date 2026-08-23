@@ -29,9 +29,9 @@ const MESSAGE_RETENTION_LIMIT = 15;
 // caps — paid is just much more generous. Once either cap is exceeded,
 // the bot tries to spend a purchased credit before falling back to a
 // hard block (see index.js).
-const FREE_MESSAGE_LIMIT = 5;
-const PAID_MESSAGE_LIMIT = 8;
-const FREE_IMAGE_LIMIT = 3;
+const FREE_MESSAGE_LIMIT = 8;
+const PAID_MESSAGE_LIMIT = 100;
+const FREE_IMAGE_LIMIT = 2;
 const PAID_IMAGE_LIMIT = 20;
 
 // Placeholder conversion rate for the manual "เติม X บาท" chat command —

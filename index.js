@@ -15,47 +15,19 @@ const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
-// Two-tier model routing: free-tier users get the small/fast model; paid
-// users get the large model. We still escalate a free user to the large
-// model when the message is an image or touches a topic BASE_PROMPT
-// treats as safety-critical (medical boundary, extreme dieting,
-// disordered-eating signals, emotional distress) — getting nuance wrong
-// there costs far more than the model-cost savings. Message length and
-// conversation length are no longer part of this decision; tier is.
+// Model routing is now a flat tier switch: free tier ALWAYS uses the
+// small/fast model, paid tier ALWAYS uses the large model — no
+// exceptions for images or safety-sensitive keywords. This intentionally
+// removes the previous escalation safety net (free users used to jump to
+// the large model for medical/disordered-eating/distress signals or
+// images); confirmed as a deliberate choice, not an oversight. If this
+// ever needs to come back, `needsLargeModel`-style keyword/image checks
+// would need to be reintroduced here.
 const MODEL_SMALL = 'claude-haiku-4-5-20251001';
 const MODEL_LARGE = 'claude-sonnet-4-6';
 
-const ESCALATION_KEYWORDS = [
-  // medical / conditions
-  'เบาหวาน', 'ไต', 'หัวใจ', 'ตั้งครรภ์', 'ยา', 'โรค', 'ป่วย', 'อาการ',
-  // extreme dieting / disordered-eating signals
-  'อดอาหาร', 'ไม่กิน', 'ล้วงคอ', 'อาเจียน', 'รู้สึกผิด', 'อ้วนไป', 'ผอมไป',
-  'หักโหม', 'ลดน้ำหนักเร็ว',
-  // emotional distress
-  'เศร้า', 'ทำร้ายตัวเอง', 'ท้อ', 'หมดหวัง', 'เครียดมาก',
-];
-
-// `content` here is whatever gets passed into getClaudeReply: a plain
-// string, or an array of content blocks (image + optional text).
-// `tier` is 'free' | 'paid' for the user sending this message.
-function needsLargeModel(content, tier) {
-  if (tier === 'paid') return true;
-
-  const blocks = Array.isArray(content) ? content : null;
-  const hasImage = blocks ? blocks.some((b) => b.type === 'image') : false;
-  if (hasImage) return true;
-
-  const text = blocks
-    ? blocks
-        .filter((b) => b.type === 'text')
-        .map((b) => b.text)
-        .join(' ')
-    : content;
-
-  if (!text) return false;
-  if (ESCALATION_KEYWORDS.some((kw) => text.includes(kw))) return true;
-
-  return false;
+function modelForTier(tier) {
+  return tier === 'paid' ? MODEL_LARGE : MODEL_SMALL;
 }
 
 // LINE's replyMessage/pushMessage accept at most 5 message objects per call.
@@ -83,6 +55,30 @@ const PAID_TIER_HISTORY_LIMIT = 20;
 
 function historyLimitForTier(tier) {
   return tier === 'paid' ? PAID_TIER_HISTORY_LIMIT : FREE_TIER_HISTORY_LIMIT;
+}
+
+// Free tier only gets to SEE the first 3 bullet lines of their memory
+// summary, per PRD 2.2 ("free tier: keeps ~3 latest items"). Nothing is
+// deleted from users.memory in the database — this is a read-time view
+// truncation only, so if a user upgrades to paid, their full memory
+// summary is immediately visible again with no data loss.
+//
+// Caveat: memory bullets aren't individually timestamped (summarizeMemory
+// regenerates the whole summary each cycle), so "first 3 lines" means
+// "whatever the model wrote first" — usually basic info/goals, per
+// SUMMARIZATION_PROMPT's category order — not strictly "3 most recently
+// mentioned facts." It reliably makes free tier's memory shallower than
+// paid's, which is the actual point of the tier gate.
+const FREE_TIER_MEMORY_ITEMS = 3;
+
+function memoryForTier(memory, tier) {
+  if (tier === 'paid' || !memory) return memory;
+
+  return memory
+    .split('\n')
+    .filter((line) => line.trim().length > 0)
+    .slice(0, FREE_TIER_MEMORY_ITEMS)
+    .join('\n');
 }
 
 // ---- Memory summarization (PRD 2.2) ----
@@ -357,12 +353,12 @@ async function getClaudeReply(userId, content) {
 
   const system = buildSystemBlocks({
     persona,
-    userMemory: memory,
+    userMemory: memoryForTier(memory, tier),
     programState: 'none',
     includeProgram: false,
   });
 
-  const model = needsLargeModel(content, tier) ? MODEL_LARGE : MODEL_SMALL;
+  const model = modelForTier(tier);
   const history = await db.getHistory(userId, historyLimitForTier(tier), persona);
 
   const response = await anthropic.messages.create({
