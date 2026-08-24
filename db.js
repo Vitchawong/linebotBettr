@@ -34,11 +34,20 @@ const PAID_MESSAGE_LIMIT = 100;
 const FREE_IMAGE_LIMIT = 2;
 const PAID_IMAGE_LIMIT = 20;
 
-// Placeholder conversion rate for the manual "เติม X บาท" chat command —
-// there's no real PromptPay pricing table yet, so this is just 1:1 baht-
-// to-credit for testing. Replace once real per-tier fixed pricing exists
-// (per the PRD: "PromptPay QR ราคาตายตัวตาม tier").
-const CREDIT_PER_BAHT = 1;
+// ── Credit top-up (TEST-ONLY input method — see TODO in index.js) ──
+// credit_balance is denominated in บาท directly (NUMERIC, not an
+// abstract "credit unit"), since overflow cost now differs by tier and
+// by message-vs-image type. Never expires (per PRD 2.5).
+//
+// Overflow pricing — what gets charged per message/image once a user is
+// past their daily free/paid allowance:
+const FREE_OVERFLOW_MESSAGE_COST_BAHT = 0.1;
+const FREE_OVERFLOW_IMAGE_COST_BAHT = 1;
+const PAID_OVERFLOW_MESSAGE_COST_BAHT = 0.15;
+const PAID_OVERFLOW_IMAGE_COST_BAHT = 1.5;
+
+// Minimum top-up amount, enforced on the manual "เติม X บาท" test command.
+const MIN_TOPUP_BAHT = 20;
 
 // ---- Schema ----
 // content is stored as JSONB because it can be a plain string (text
@@ -52,7 +61,7 @@ CREATE TABLE IF NOT EXISTS users (
   message_count           INTEGER NOT NULL DEFAULT 0,
   image_count             INTEGER NOT NULL DEFAULT 0,
   message_count_reset_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  credit_balance          INTEGER NOT NULL DEFAULT 0,
+  credit_balance          NUMERIC(10,2) NOT NULL DEFAULT 0,
   memory                  TEXT NOT NULL DEFAULT '',
   created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -77,7 +86,14 @@ async function initSchema() {
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS memory TEXT NOT NULL DEFAULT ''`);
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS message_count_reset_at TIMESTAMPTZ NOT NULL DEFAULT now()`);
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS image_count INTEGER NOT NULL DEFAULT 0`);
-  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS credit_balance INTEGER NOT NULL DEFAULT 0`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS credit_balance NUMERIC(10,2) NOT NULL DEFAULT 0`);
+  // Migration: credit_balance used to be an abstract INTEGER unit count;
+  // now it's a real บาท amount (NUMERIC). Converts the column type in
+  // place if it's still the old INTEGER type. Any existing test-phase
+  // balances get reinterpreted numerically as baht (e.g. old "20 credits"
+  // becomes "20.00 บาท") — fine for test data, but flagging in case any
+  // pre-existing balances need manual review before this ships for real.
+  await pool.query(`ALTER TABLE users ALTER COLUMN credit_balance TYPE NUMERIC(10,2)`);
   await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS persona TEXT`);
   console.log('DB schema ready.');
 }
@@ -313,6 +329,10 @@ module.exports = {
   PAID_MESSAGE_LIMIT,
   FREE_IMAGE_LIMIT,
   PAID_IMAGE_LIMIT,
-  CREDIT_PER_BAHT,
+  FREE_OVERFLOW_MESSAGE_COST_BAHT,
+  FREE_OVERFLOW_IMAGE_COST_BAHT,
+  PAID_OVERFLOW_MESSAGE_COST_BAHT,
+  PAID_OVERFLOW_IMAGE_COST_BAHT,
+  MIN_TOPUP_BAHT,
   MESSAGE_RETENTION_LIMIT,
 };

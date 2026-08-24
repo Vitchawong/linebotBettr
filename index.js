@@ -318,37 +318,40 @@ async function getClaudeReply(userId, content) {
   const { messageCount, imageCount } = await db.incrementCounters(userId, isImage);
 
   // Hard cutoffs — apply to BOTH tiers now, paid just has a much higher
-  // ceiling (100 messages/20 images per day vs free's 15/3). Before
-  // actually blocking, try spending a purchased credit (see "เติม X บาท"
-  // command above) — if the user has a balance, the message goes through
-  // normally instead of being blocked. Message-limit check takes
-  // priority over the image-limit check: if they're out of messages
-  // entirely, that's the more relevant thing to tell them.
-  const CREDIT_COST_MESSAGE = 1;
-  const CREDIT_COST_IMAGE = 3; // images are the more expensive path (large model)
+  // ceiling (100 messages/20 images per day vs free's 8/2). Before
+  // actually blocking, try spending purchased credit balance (in บาท —
+  // see "เติม X บาท" command below) — if the user has enough, the
+  // message goes through normally instead of being blocked. Overflow
+  // cost is tier + type specific per the pricing sheet. Message-limit
+  // check takes priority over the image-limit check: if they're out of
+  // messages entirely, that's the more relevant thing to tell them.
+  const messageOverflowCost =
+    tier === 'paid' ? db.PAID_OVERFLOW_MESSAGE_COST_BAHT : db.FREE_OVERFLOW_MESSAGE_COST_BAHT;
+  const imageOverflowCost =
+    tier === 'paid' ? db.PAID_OVERFLOW_IMAGE_COST_BAHT : db.FREE_OVERFLOW_IMAGE_COST_BAHT;
   const messageLimit = messageLimitForTier(tier);
   const imageLimit = imageLimitForTier(tier);
 
   if (messageCount > messageLimit) {
-    const remainingCredits = await db.spendCredit(userId, CREDIT_COST_MESSAGE);
+    const remainingCredits = await db.spendCredit(userId, messageOverflowCost);
     if (remainingCredits === null) {
       const reply = blockedMessage(persona, tier);
       await db.pushMessage(userId, 'assistant', reply, persona);
-      console.log(`[${userId}] persona=${persona} tier=${tier} BLOCKED (message_count=${messageCount}/${messageLimit}, no credits)`);
+      console.log(`[${userId}] persona=${persona} tier=${tier} BLOCKED (message_count=${messageCount}/${messageLimit}, insufficient credit for ${messageOverflowCost} บาท)`);
       return reply;
     }
-    console.log(`[${userId}] persona=${persona} tier=${tier} over message limit, spent ${CREDIT_COST_MESSAGE} credit (remaining=${remainingCredits})`);
+    console.log(`[${userId}] persona=${persona} tier=${tier} over message limit, spent ${messageOverflowCost} บาท (remaining=${remainingCredits} บาท)`);
   }
 
   if (isImage && imageCount > imageLimit) {
-    const remainingCredits = await db.spendCredit(userId, CREDIT_COST_IMAGE);
+    const remainingCredits = await db.spendCredit(userId, imageOverflowCost);
     if (remainingCredits === null) {
       const reply = imageBlockedMessage(persona, tier);
       await db.pushMessage(userId, 'assistant', reply, persona);
-      console.log(`[${userId}] persona=${persona} tier=${tier} IMAGE BLOCKED (image_count=${imageCount}/${imageLimit}, no credits)`);
+      console.log(`[${userId}] persona=${persona} tier=${tier} IMAGE BLOCKED (image_count=${imageCount}/${imageLimit}, insufficient credit for ${imageOverflowCost} บาท)`);
       return reply;
     }
-    console.log(`[${userId}] persona=${persona} tier=${tier} over image limit, spent ${CREDIT_COST_IMAGE} credits (remaining=${remainingCredits})`);
+    console.log(`[${userId}] persona=${persona} tier=${tier} over image limit, spent ${imageOverflowCost} บาท (remaining=${remainingCredits} บาท)`);
   }
 
   const system = buildSystemBlocks({
@@ -527,16 +530,34 @@ async function handleEvent(event) {
       });
     }
 
-    // Manual credit top-up for testing before a real PromptPay payment
-    // webhook exists. See db.addCredits() / db.CREDIT_PER_BAHT.
+    // ═══════════════════════════════════════════════════════════════
+    // TODO (TEST-ONLY — DELETE THIS ENTIRE HANDLER BLOCK THE MOMENT A
+    // REAL PAYMENT SYSTEM EXISTS): this lets ANYONE top up their own
+    // credit balance just by typing a message — there is NO payment
+    // verification whatsoever. It exists purely so the overflow-credit
+    // spending logic (see getClaudeReply above) can be tested before
+    // PromptPay/LINE Pay integration is built. Replace this with a real
+    // payment webhook handler (see db.addCredits() — that function stays,
+    // only this chat-command trigger needs to go) before this ships to
+    // real users, or anyone can grant themselves unlimited free usage.
+    // ═══════════════════════════════════════════════════════════════
     const topupMatch = text.match(TOPUP_COMMAND_RE);
     if (topupMatch) {
       const baht = parseInt(topupMatch[1], 10);
-      const credits = baht * db.CREDIT_PER_BAHT;
-      const newBalance = await db.addCredits(userId, credits);
+
+      if (baht < db.MIN_TOPUP_BAHT) {
+        return client.replyMessage(event.replyToken, {
+          type: 'text',
+          text: `เติมขั้นต่ำ ${db.MIN_TOPUP_BAHT} บาทนะ (พิมพ์ "เติม ${db.MIN_TOPUP_BAHT} บาท" ขึ้นไป)`,
+        });
+      }
+
+      // credit_balance is denominated directly in บาท now — no unit
+      // conversion needed, 1 บาท top-up = 1.00 credit_balance.
+      const newBalance = await db.addCredits(userId, baht);
       return client.replyMessage(
         event.replyToken,
-        toLineMessages(`เติมเครดิตแล้ว ${credits} เครดิต (จาก ${baht} บาท)|||ยอดคงเหลือตอนนี้ ${newBalance} เครดิต (ใช้สำหรับเทสต์ ยังไม่ใช่การชำระเงินจริง)`)
+        toLineMessages(`เติมเครดิตแล้ว ${baht} บาท|||ยอดคงเหลือตอนนี้ ${newBalance} บาท (ใช้สำหรับเทสต์ ยังไม่ใช่การชำระเงินจริง — ไม่มีวันหมดอายุ)`)
       );
     }
 
@@ -563,7 +584,7 @@ async function handleEvent(event) {
         `Tier: ${tierLabel}`,
         `ข้อความวันนี้: ${messageCount}/${messageLimit}`,
         `รูปภาพวันนี้: ${imageCount}/${imageLimit}`,
-        `เครดิตคงเหลือ: ${credits}`,
+        `เครดิตคงเหลือ: ${credits} บาท`,
       ];
 
       return client.replyMessage(event.replyToken, toLineMessages(lines.join('|||')));
