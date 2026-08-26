@@ -23,11 +23,50 @@ const anthropic = new Anthropic({
 // images); confirmed as a deliberate choice, not an oversight. If this
 // ever needs to come back, `needsLargeModel`-style keyword/image checks
 // would need to be reintroduced here.
+// Model routing:
+// - free tier: ALWAYS the small/fast model, no exceptions — confirmed
+//   deliberate decision, even for images or safety-sensitive content.
+// - paid tier: defaults to the small model too (cost control), but
+//   escalates to the large model for complex or heavy-emotion messages
+//   (per PRD system-prompt cost-control note: "ข้อความทั่วไปใช้ Claude
+//   รุ่นเล็ก — escalate ขึ้นรุ่นใหญ่เฉพาะเมื่อซับซ้อน/อารมณ์หนัก").
+//   Free tier does NOT get this escalation — that's a separate,
+//   explicitly confirmed decision from earlier in this project.
 const MODEL_SMALL = 'claude-haiku-4-5-20251001';
 const MODEL_LARGE = 'claude-sonnet-4-6';
 
-function modelForTier(tier) {
-  return tier === 'paid' ? MODEL_LARGE : MODEL_SMALL;
+// Signals treated as "complex/อารมณ์หนัก" for paid-tier escalation:
+// medical conditions, extreme dieting/disordered-eating signals, and
+// emotional distress. This is a plain keyword match, not true complexity
+// detection — genuinely "complex" (e.g. multi-part reasoning) isn't
+// reliably catchable by regex, so this only covers the emotional-weight
+// half of the PRD's "ซับซ้อน/อารมณ์หนัก" criterion, not full complexity.
+const ESCALATION_KEYWORDS = [
+  // medical / conditions
+  'เบาหวาน', 'ไต', 'หัวใจ', 'ตั้งครรภ์', 'ยา', 'โรค', 'ป่วย', 'อาการ',
+  // extreme dieting / disordered-eating signals
+  'อดอาหาร', 'ไม่กิน', 'ล้วงคอ', 'อาเจียน', 'รู้สึกผิด', 'อ้วนไป', 'ผอมไป',
+  'หักโหม', 'ลดน้ำหนักเร็ว',
+  // emotional distress
+  'เศร้า', 'ทำร้ายตัวเอง', 'ท้อ', 'หมดหวัง', 'เครียดมาก',
+];
+
+function contentToPlainText(content) {
+  const blocks = Array.isArray(content) ? content : null;
+  return blocks
+    ? blocks
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text)
+        .join(' ')
+    : content || '';
+}
+
+function selectModel(content, tier) {
+  if (tier !== 'paid') return MODEL_SMALL; // free tier: flat, no escalation
+
+  const text = contentToPlainText(content);
+  if (text && ESCALATION_KEYWORDS.some((kw) => text.includes(kw))) return MODEL_LARGE;
+  return MODEL_SMALL;
 }
 
 // LINE's replyMessage/pushMessage accept at most 5 message objects per call.
@@ -361,7 +400,7 @@ async function getClaudeReply(userId, content) {
     includeProgram: false,
   });
 
-  const model = modelForTier(tier);
+  const model = selectModel(content, tier);
   const history = await db.getHistory(userId, historyLimitForTier(tier), persona);
 
   const response = await anthropic.messages.create({
